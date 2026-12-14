@@ -22,6 +22,7 @@ try:
 except ImportError:
     from json import loads
 
+FIELDS = json.loads(Path(__file__).with_name("fields.json").read_text())
 AIRPORTS = defaultdict(list)
 catalog = Path(__file__).with_name("airports.json")
 if not catalog.exists():
@@ -95,6 +96,84 @@ def transition(points, i, arrival):
     return cs, code, "arrival" if arrival else "departure", int((ground[0]+air[0])/2), math.ceil(gap)
 
 
+def airborne(points, idx, arrival):
+    """A low runway-aligned track at a trace boundary, never a mid-flight overpass."""
+    low = points[idx]
+    if not isinstance(low[3], (int, float)) or not -1000 <= low[3] <= 16000:
+        return None
+    if not 75 <= (low[4] or 0) <= 235 or not all(isinstance(low[k], (float,int)) for k in (1,2,5)):
+        return None
+    code = nearest(low[1],low[2])
+    if code not in FIELDS:
+        return None
+    elevation, headings = FIELDS[code]
+    if not -150 <= low[3]-elevation <= 1000:
+        return None
+    if not any(abs((h-low[5]+180)%360-180) <= 22 for h in headings):
+        return None
+    direction = -1 if arrival else 1
+    calls, seen, last = set(), 0, low
+    # Require a continuous, directed altitude change and a plausible path
+    # away from the low point. Reject mixed callsigns and sparse approaches.
+    for j in range(idx, -1 if arrival else len(points), direction):
+        row = points[j]
+        dt_s = direction*(row[0]-low[0])
+        if not 0 <= dt_s <= 120 or not isinstance(row[3], (int,float)):
+            break
+        if j != idx and (points[max(j,j-direction)][6] & 2 or not 0 < direction*(row[0]-last[0]) <= 45):
+            break
+        if row[3] < last[3]-125 or row[3] < low[3]-125:
+            return None
+        if not all(isinstance(row[k], (float,int)) for k in (1,2)):
+            return None
+        name = (row[8] or {}).get("flight")
+        if name and name.strip():
+            calls.add(name.strip().upper())
+        if len(calls)>1:
+            return None
+        seen += 1
+        last = row
+        if dt_s >= 15 and seen >= 3 and row[3]-low[3] >= 700:
+            north = 111.2 * (row[1]-low[1])
+            east = 111.2 * ((row[2]-low[2]+180)%360-180)*math.cos(math.radians(low[1]))
+            km = math.hypot(north,east)
+            heading = math.degrees(math.atan2(direction*east,direction*north))
+            if not 0.027*dt_s <= km <= 0.16*dt_s or abs((heading-low[5]+180)%360-180)>32:
+                return None
+            if calls:
+                break
+    if len(calls)!=1 or seen<3 or last[3]-low[3]<700 or direction*(last[0]-low[0])<15:
+        return None
+    cs = calls.pop()
+    if not re.fullmatch(r"[A-Z]{3}[0-9][A-Z0-9]{0,4}", cs):
+        return None
+    # Use the observed point, with no extrapolation to a touchdown time.
+    return cs, code, "arrival" if arrival else "departure", int(low[0]), 1
+
+
+def movements(rows):
+    strong, fallback = [], []
+    for i,row in enumerate(rows):
+        if row[3] == "ground":
+            continue
+        for arrival, neighbor in ((False,i-1),(True,i+1)):
+            inside = 0 <= neighbor < len(rows)
+            if inside and rows[neighbor][3] == "ground":
+                event = transition(rows,max(i,neighbor),arrival)
+                if event:
+                    strong.append((*event,False))
+                    continue
+            elif inside and abs(row[0]-rows[neighbor][0]) < 300:
+                continue
+            estimate = airborne(rows,i,arrival)
+            if estimate:
+                fallback.append((*estimate,True))
+    yield from strong
+    for candidate in fallback:
+        if not any(candidate[:3]==r[:3] and abs(candidate[3]-r[3])<=1800 for r in strong):
+            yield candidate
+
+
 def process(item):
     epoch, batch = item
     results = []
@@ -103,7 +182,7 @@ def process(item):
             raw = gz.read(24_000_001)
         if len(raw) > 24_000_000:
             raise ValueError("Abnormal trace size")
-        if b'"ground"' not in raw or b'"flight"' not in raw:
+        if b'"flight"' not in raw:
             continue
         doc = loads(raw)
         if doc.get("icao") != hx or (doc.get("dbFlags") or 0) & 13:
@@ -112,17 +191,10 @@ def process(item):
         offset = doc["timestamp"] - epoch
         if not rows or abs(offset) >= 86400:
             continue
-        previous = rows[0][3] == "ground"
-        for i, row in enumerate(rows):
-            ground = row[3] == "ground"
-            if ground != previous:
-                previous = ground
-                event = transition(rows, i, ground)
-                if event:
-                    cs, icao, kind, second, gap = event
-                    ts = int(epoch+offset+second)
-                    if epoch <= ts < epoch+86400:
-                        results.append((cs, kind, icao, ts, gap, hx))
+        for cs, icao, kind, second, gap, inferred in movements(rows):
+            ts = int(epoch+offset+second)
+            if epoch <= ts < epoch+86400:
+                results.append((cs,kind,icao,ts,gap,hx,inferred))
     return results
 
 

@@ -31,25 +31,29 @@ def pack(day, source, rows):
     parts = [{} for _ in range(128)]
     counts = Counter()
     airports = set()
-    occurrences = Counter((r[0], r[1]) for r in rows)
-    for cs, kind, icao, ts, gap, _ in rows:
+    occurrences = Counter(tuple(r[:3]) for r in rows)
+    for cs, kind, icao, ts, gap, _, *flags in rows:
         if not (re.fullmatch("[A-Z]{3}[0-9][A-Z0-9]{0,4}", cs) and icao in catalog
                 and kind in ("arrival", "departure") and 0 <= ts-start < 86400 and 1 <= gap <= 120):
             raise ValueError("Invalid movement")
-        if occurrences[cs, kind] != 1:
+        if occurrences[cs, kind, icao] != 1:
             counts["skipped"] += 1
             continue
-        parts[shard(cs)].setdefault(cs, []).append([icao, ts-start, gap if kind == "arrival" else -gap])
+        event = [icao, ts-start, gap if kind == "arrival" else -gap]
+        if flags and flags[0]:
+            event.append(1)
+            counts["airborne"] += 1
+        parts[shard(cs)].setdefault(cs, []).append(event)
         airports.add(icao)
         counts[kind] += 1
     payloads = list(map(compact, parts))
     body = "\n".join(payloads)
-    if max(map(len, payloads)) > 94000 or len(body) > 3900000:
+    if max(map(len, payloads)) > 94000 or len(body) > 6900000:
         raise ValueError("Size limit")
     manifest = dict(day=day, tag=source["tag"], sha256=[a["digest"] for a in source["assets"]],
                     batch=hashlib.sha256((day+compact(payloads)).encode()).hexdigest(),
                     checksum=hashlib.sha256((day+"\n"+body).encode()).hexdigest(),
-                    version=1, source="adsb.lol", license="ODbL-1.0", airports=len(airports),
+                    version=2, airborne=counts["airborne"], source="adsb.lol", license="ODbL-1.0", airports=len(airports),
                     callsigns=sum(map(len, parts)), arrival=counts["arrival"],
                     departure=counts["departure"], skipped=counts["skipped"])
     return manifest, body
@@ -59,7 +63,7 @@ def gh(*args):
     return subprocess.check_output(["gh", *args], text=True, timeout=120)
 
 
-def build(day):
+def build(day, backfill=False):
     tag = "v"+day.replace("-", ".")+"-planes-readsb-prod-0"
     repo = "adsblol/globe_history_"+day[:4]
     try:
@@ -69,6 +73,8 @@ def build(day):
             release = json.load(response)
     except urllib.error.HTTPError as error:
         if error.code == 404:
+            if backfill:
+                raise
             print(day, "pending")
             return
         raise
@@ -82,7 +88,7 @@ def build(day):
             raise ValueError("Insufficient coverage")
         summary = folder/"summary.ndjson"
         summary.write_text(compact(manifest)+"\n"+body+"\n")
-        if not 1 <= (dt.datetime.now(dt.UTC).date()-dt.date.fromisoformat(day)).days <= 5:
+        if not 1 <= (dt.datetime.now(dt.UTC).date()-dt.date.fromisoformat(day)).days <= (35 if backfill else 5):
             return
         notes = (f"Estimates from [adsb.lol contributors](https://github.com/{repo}/releases/tag/{tag}) "
                  "under [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/). "
@@ -99,6 +105,15 @@ def main():
     if os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted":
         raise RuntimeError("This job requires a GitHub-hosted runner")
     today = dt.datetime.now(dt.UTC).date()
+    if os.getenv("BACKFILL_DAY"):
+        day = dt.date.fromisoformat(os.environ["BACKFILL_DAY"])
+        if not 1 <= (today-day).days <= 35:
+            raise ValueError("Backfill date outside retention")
+        tag = "day-"+day.isoformat()
+        releases = json.loads(gh("release", "list", "--limit", "100", "--json", "tagName,isDraft"))
+        if not any(r["tagName"]==tag and not r["isDraft"] for r in releases):
+            build(day.isoformat(), backfill=True)
+        return
     days = [(today-dt.timedelta(days=i)).isoformat() for i in range(1, 6)]
     releases = json.loads(gh("release", "list", "--limit", "100", "--json", "tagName,isDraft,name"))
     published = set()

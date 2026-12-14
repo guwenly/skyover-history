@@ -3,9 +3,6 @@ on:
   schedule:
     - cron: '23 0,6,12,18 * * *'
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/history.yml']
 permissions:
   contents: write
 concurrency:
@@ -13,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   compact:
-    if: github.repository == 'guwenly/skyover-history' && github.ref == 'refs/heads/main'
+    if: github.event.repository.private == false && github.repository == 'guwenly/skyover-history' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 100
     steps:
