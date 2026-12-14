@@ -1,5 +1,8 @@
 name: Five days of flight history
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/history.yml']
   schedule:
     - cron: '23 0,6,12,18 * * *'
   workflow_dispatch:
