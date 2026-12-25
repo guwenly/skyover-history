@@ -1,8 +1,9 @@
 import datetime as dt
+import gzip
 import json
 import unittest
 from unittest.mock import patch
-from prepare import transition, movements, airborne
+from prepare import MAX_TRACE_BYTES, process, transition, movements, airborne
 from runner import main, pack, shard
 
 
@@ -66,6 +67,15 @@ class HistoryTests(unittest.TestCase):
         main()
         self.assertEqual([call.args[0] for call in build.call_args_list],[day(i) for i in (1,3,4,5)])
         gh.assert_called_with("release","delete","day-"+day(6),"--cleanup-tag","--yes")
+
+    def test_trace_size_guard(self):
+        epoch = 0
+        doc = {"icao":"abcdef","timestamp":0,"trace":[],"dbFlags":0}
+        raw = json.dumps(doc).encode()
+        self.assertEqual(process((epoch, [("abcdef", gzip.compress(raw))])), [])
+        oversized = raw + b" " * MAX_TRACE_BYTES
+        with self.assertRaisesRegex(ValueError, "Abnormal trace size"):
+            process((epoch, [("abcdef", gzip.compress(oversized))]))
 
 
 if __name__ == "__main__":

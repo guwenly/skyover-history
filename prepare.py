@@ -23,6 +23,8 @@ except ImportError:
     from json import loads
 
 FIELDS = json.loads(Path(__file__).with_name("fields.json").read_text())
+MAX_MEMBER_BYTES = 8_000_000
+MAX_TRACE_BYTES = 96_000_000
 AIRPORTS = defaultdict(list)
 catalog = Path(__file__).with_name("airports.json")
 if not catalog.exists():
@@ -179,8 +181,8 @@ def process(item):
     results = []
     for hx, data in batch:
         with gzip.GzipFile(fileobj=io.BytesIO(data)) as gz:
-            raw = gz.read(24_000_001)
-        if len(raw) > 24_000_000:
+            raw = gz.read(MAX_TRACE_BYTES + 1)
+        if len(raw) > MAX_TRACE_BYTES:
             raise ValueError("Abnormal trace size")
         if b'"flight"' not in raw:
             continue
@@ -205,7 +207,7 @@ def batches(stream, epoch, counts):
             m = re.fullmatch(r"(?:\./)?traces/[0-9a-f]{2}/trace_full_([0-9a-f]{6})\.json", member.name)
             if not m or not member.isfile():
                 continue
-            if member.size > 8_000_000:
+            if member.size > MAX_MEMBER_BYTES:
                 raise ValueError("Abnormal member size")
             batch.append((m[1],archive.extractfile(member).read()))
             counts[0] += 1
